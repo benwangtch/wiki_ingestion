@@ -1,0 +1,35 @@
+INTERNAL USE ONLY
+Document: Monthly Yield Review
+Division: Yield Engineering
+Meeting Date: 2026-05-20
+Chair: Dr Raj Patel (Yield Engineering Director)
+
+1. DEFECT DENSITY TRENDS (Kevin Huang)
+   - N3E defect density D0: 0.052 defects/cm2, down from 0.061 last month.
+     Target for Q2 2026 is 0.048 defects/cm2.
+   - Dominant defect signature remains BEOL metal bridging at M4 and M5,
+     accounting for 38% of all yield-limiting defects.
+   - Particle excursion on 2026-05-11 traced to the CMP-18-15 pad conditioner
+     arm failure reported by Fab Operations. 340 wafers reworked, no scrap.
+
+2. PARAMETRIC YIELD (Grace Tsai)
+   - N3E line yield: 94.8%, against a 95.0% target.
+   - N5 line yield: 96.9%, meeting its 96.5% target.
+   - Vt shift observed on the N3E high voltage device, +12 mV versus the
+     process of record. Traced to the HfO2 ALD precursor lot change.
+     Containment: lot-level screening until the next precursor qualification.
+
+3. SPC AND PROCESS CONTROL
+   - 14 SPC rule violations this month, 11 closed within the 48 hour target.
+   - New SPC chart added for EUV dose uniformity following the NXE-18-03
+     collector mirror contamination event.
+
+4. CUSTOMER QUALITY
+   - Customer A audit scheduled 2026-06-09, focused on lot genealogy
+     traceability and SPC compliance evidence.
+   - Zero customer returns for the third consecutive month.
+
+5. ACTION ITEMS
+   - Kevin Huang: complete BEOL metal bridging Pareto by 2026-05-29.
+   - Grace Tsai: qualify the replacement HfO2 precursor lot by 2026-06-05.
+   - Dr Raj Patel: present the Q2 yield roadmap to the site manager 2026-06-02.

@@ -1,0 +1,23 @@
+services:
+  paradedb:
+    # ParadeDB = Postgres + pg_search (BM25) + pgvector, which is exactly the
+    # combination the wiki_index table needs for hybrid retrieval.
+    image: paradedb/paradedb:latest
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: wiki
+    ports:
+      - "5432:5432"
+    volumes:
+      - paradedb_data:/var/lib/postgresql/data
+      # Everything in docker-entrypoint-initdb.d runs once on an empty volume.
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d wiki"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  paradedb_data:

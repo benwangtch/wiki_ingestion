@@ -1,0 +1,45 @@
+INTERNAL USE ONLY
+Document: Weekly Fab Operations Meeting Minutes
+Division: Fab Operations - Fab 18
+Meeting Date: 2026-05-23
+Facilitator: Victor Chang (Fab 18 Site Manager)
+Recorder: Linda Chou (Operations Coordinator)
+
+1. WEEKLY PRODUCTION SUMMARY (Brian Wu)
+   - Total wafer starts (Week 21, 2026-05-18 to 2026-05-24):
+     * N3E: 25,900 wafer starts (target: 26,000). Achievement: 99.6%.
+     * N5: 18,100 wafer starts (target: 18,000). Achievement: 100.6%.
+     * N7P: 10,000 wafer starts (target: 10,000). Achievement: 100.0%.
+   - Fab 18 capacity utilization: 96.2%, improved from 94.3%.
+   - BEOL etch bottleneck: RESOLVED. Kiyo-18-04 returned to production 2026-05-19
+     on schedule. Kiyo-18-07 returned 2026-05-23, one day ahead of schedule.
+   - Cycle time for N3E: 22.1 days, a 0.2 day improvement.
+
+2. EQUIPMENT AVAILABILITY (Amy Chen)
+   - OEE week average: 89.1%, improved from 87.3%. Target >= 88%. PASS.
+   - New KLA Surfscan SP7 defect inspection tool delivered to B3 receiving dock
+     on 2026-05-21. Installation window 2026-05-26 to 2026-06-06.
+     Projected to add 30% additional inline inspection capacity.
+
+3. FACILITIES AND UTILITIES (Peter Hsu)
+   - RO membrane replacement in the water recycling plant completed 2026-05-18.
+     Water recovery rate improved from 78% to 84%, saving about 1,200 tonnes/year.
+   - Chiller CH-18-03 replacement completed early, during the 02:00-06:00 window
+     on 2026-05-20, with no production impact. Upgraded to 4,200 kW capacity.
+   - Q3 2026 power demand forecast including the N2 ramp is 155 MW peak,
+     leaving a 5 MW buffer against the 160 MW contract.
+
+4. Q1 2026 COST REVIEW (Sarah Ng, Finance Controller)
+   - Fab 18 Q1 2026 fully loaded cost per wafer for N3E: USD 17,240 actual
+     against a USD 16,800 target, 2.6% over.
+   - Drivers: equipment depreciation +USD 180/wafer, chemicals and materials
+     +USD 140/wafer (EUV photoresist price increase of 8.5%), energy +USD 120/wafer.
+   - Q2 2026 target is USD 17,000/wafer. Savings initiatives: CMP slurry
+     consumption optimization (USD 45/wafer), N2 gas recycling upgrade
+     (USD 30/wafer), EUV resist utilization improvement (USD 55/wafer).
+
+5. SAFETY AND EHS (Jason Liao)
+   - EHS-26-0312 root cause report submitted to corporate EHS on 2026-05-20, on time.
+   - H2SO4 drain line inspection (Line 6) completed 2026-05-22, no leaks found.
+   - All 184 operators in B1 completed annual chemical safety refresher training.
+   - MOEA environmental inspection scheduled 2026-06-18; documentation due 2026-06-12.

@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+.env
+
+# Generated wiki content — the pipeline rebuilds it from samples/
+data/
