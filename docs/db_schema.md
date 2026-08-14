@@ -1,24 +1,45 @@
 # Database schema reference
 
-DDL: [`sql/001_schema.sql`](../sql/001_schema.sql) ·
-Search indexes: [`sql/002_search_indexes.sql`](../sql/002_search_indexes.sql) ·
-ORM: [`src/wiki_ingestion/db/models/`](../src/wiki_ingestion/db/models/)
+Models: [`src/wiki_ingestion/db/models/`](../src/wiki_ingestion/db/models/) ·
+Migrations: [`alembic/versions/`](../alembic/versions/) ·
+Base: [`db/base.py`](../src/wiki_ingestion/db/base.py)
 
-## Base columns (every table)
+The models are the source of truth; there is no hand-maintained DDL. To read the
+schema as SQL: `uv run alembic upgrade head --sql`.
+
+## Common columns (every table, via `CommonColumnModel`)
 
 | Column | Type | Notes |
 |---|---|---|
-| `id` | `UUID` PK | `gen_random_uuid()`. Stable across environments; what everything links by. |
+| `<table>_id` | `VARCHAR(50)` PK | UUID string, generated application-side. Doubles as the pg_search `key_field` on searchable tables. |
 | `remark` | `TEXT` | Free-text note. |
-| `create_datetime` | `TIMESTAMPTZ` | `now()` |
-| `update_datetime` | `TIMESTAMPTZ` | Bumped by the `wiki_touch_row()` trigger. |
-| `create_user` | `TEXT` | Actor that inserted the row. |
-| `update_user` | `TEXT` | Actor that last changed it. |
+| `create_datetime` | `TIMESTAMP(0) WITHOUT TIME ZONE` | Naive, second precision. |
+| `update_datetime` | `TIMESTAMP(0) WITHOUT TIME ZONE` | `onupdate=datetime.now`. |
+| `create_user` | `VARCHAR(128)` | Actor that inserted the row. |
+| `update_user` | `VARCHAR(128)` | Actor that last changed it. |
 | `is_deleted` | `BOOLEAN` | Soft delete — provenance must outlive the source file. |
-| `row_version` | `INTEGER` | Incremented by the trigger; optimistic-lock hook. |
+| `row_version` | `INTEGER` | Bumped by `touch()`; optimistic-lock hook. |
 
-Searchable tables (`wiki_index`, `wiki_page`, `wiki_raw_file`) additionally carry
-`seq_id BIGINT` — pg_search's `key_field` wants a monotonic integer.
+Naming follows the team convention: indexes are `f"{__tablename__}_<suffix>"` and
+unique constraints `f"{__tablename__}_<name>_unique"`, both declared in
+`__table_args__`.
+
+## BM25 indexes
+
+`wiki_index` and `wiki_raw_file` carry a `<table>_bm25_fulltext` index built by
+`bm25_with()` in `db/base.py`. Each indexed column produces two BM25 fields:
+
+| Field | Tokenizer | Purpose |
+|---|---|---|
+| `<column>` | `chinese_lindera` + English stemmer | CJK segmentation |
+| `<column>_en` | `default` + English stemmer | English stemming over the same column |
+
+Both are searched, so a mixed zh/en query matches whichever fits. `key_field` is
+the table's primary key.
+
+> `bm25_with()` emits the `text_fields` JSON **already single-quoted**.
+> SQLAlchemy renders `postgresql_with` values verbatim, and PostgreSQL's
+> storage-parameter grammar rejects a bare `{`. See `tests/test_db_schema.py`.
 
 ## Entity relationships
 
@@ -54,26 +75,26 @@ One per department / data domain.
 
 | Column | Type | Notes |
 |---|---|---|
-| `code` | `TEXT` UNIQUE | Slug used in routes and by the MCP tools (`FabOps`). |
-| `display_name` | `TEXT` | |
-| `department` | `TEXT` | Owning org unit. |
+| `code` | `VARCHAR(64)` UNIQUE | Slug used in routes and by the MCP tools (`FabOps`). |
+| `display_name` | `VARCHAR(256)` | |
+| `department` | `VARCHAR(128)` | Owning org unit. |
 | `description` | `TEXT` | |
-| `parent_namespace_id` | `UUID` FK self | **Unused in phase 1** — the nesting hook. |
-| `path` | `TEXT` | Materialised path (`FabOps`, later `Fab/FabOps`). |
+| `parent_namespace_id` | `VARCHAR(50)` FK self | **Unused in phase 1** — the nesting hook. |
+| `path` | `VARCHAR(512)` | Materialised path (`FabOps`, later `Fab/FabOps`). |
 | `depth` | `INTEGER` | 0 while flat. |
-| `storage_route` | `TEXT` | `namespaces/<code>` |
-| `classification` | `TEXT` | `public` / `internal` / `confidential` / `restricted`. Inherited by derived artifacts. |
-| `status` | `TEXT` | `active` / `archived` |
+| `storage_route` | `VARCHAR(512)` | `namespaces/<code>` |
+| `classification` | `VARCHAR(32)` | `public` / `internal` / `confidential` / `restricted`. Inherited by derived artifacts. |
+| `status` | `VARCHAR(32)` | `active` / `archived` |
 | `settings` | `JSONB` | Per-namespace model + prompt overrides. |
 
 ## wiki_namespace_acl
 
 | Column | Type | Notes |
 |---|---|---|
-| `namespace_id` | `UUID` FK | |
-| `principal_type` | `TEXT` | `user` / `group` / `role` / `service` |
-| `principal_id` | `TEXT` | `ben@corp`, `grp-fabops`, or `*` |
-| `permission` | `wiki_acl_level` | `read` / `write` / `admin` |
+| `namespace_id` | `VARCHAR(50)` FK | |
+| `principal_type` | `VARCHAR(32)` | `user` / `group` / `role` / `service` |
+| `principal_id` | `VARCHAR(256)` | `ben@corp`, `grp-fabops`, or `*` |
+| `permission` | `VARCHAR(16)` | `read` / `write` / `admin` |
 
 UNIQUE `(namespace_id, principal_type, principal_id, permission)`.
 **A namespace with zero ACL rows is readable by everyone**; the first row makes
@@ -83,17 +104,17 @@ it deny-by-default.
 
 | Column | Type | Notes |
 |---|---|---|
-| `namespace_id` | `UUID` FK | |
-| `file_route` | `TEXT` UNIQUE | `namespaces/FabOps/raw/Weekly_2026-05-23.txt` |
-| `file_name` | `TEXT` | |
-| `media_type` | `TEXT` | |
+| `namespace_id` | `VARCHAR(50)` FK | |
+| `file_route` | `VARCHAR(1024)` UNIQUE | `namespaces/FabOps/raw/Weekly_2026-05-23.txt` |
+| `file_name` | `VARCHAR(512)` | |
+| `media_type` | `VARCHAR(128)` | |
 | `size_bytes` | `BIGINT` | |
-| `content_hash` | `TEXT` | sha256. UNIQUE with `namespace_id` → idempotent re-ingest. |
+| `content_hash` | `VARCHAR(64)` | sha256. UNIQUE with `namespace_id` → idempotent re-ingest. |
 | `extracted_text` | `TEXT` | Plain text copy, so raw material is BM25-searchable. |
 | `doc_date` | `DATE` | Report/occurrence date; drives timeline ordering. |
 | `source_system` / `source_uri` / `source_author` | `TEXT` | Where it came from. |
-| `classification` | `TEXT` | Can be stricter than the namespace's. |
-| `status` | `wiki_file_status` | `registered` → `extracted` → `ingested` / `failed` / `skipped` |
+| `classification` | `VARCHAR(32)` | Can be stricter than the namespace's. |
+| `status` | `VARCHAR(32)` | `registered` → `extracted` → `ingested` / `failed` / `skipped` |
 | `error_message` | `TEXT` | |
 | `meta` | `JSONB` | |
 
@@ -101,17 +122,17 @@ it deny-by-default.
 
 | Column | Type | Notes |
 |---|---|---|
-| `namespace_id` | `UUID` FK | |
-| `page_route` | `TEXT` | Slug. UNIQUE with `namespace_id`. The name agents use. |
-| `title` | `TEXT` | Human title. |
-| `page_kind` | `wiki_page_kind` | `entity` / `concept` / `event` / `procedure` / `other` |
-| `status` | `wiki_page_status` | `draft` / `published` / `archived` / `redirected` |
-| `content_route` | `TEXT` UNIQUE | Where the markdown body is. |
+| `namespace_id` | `VARCHAR(50)` FK | |
+| `page_route` | `VARCHAR(512)` | Slug. UNIQUE with `namespace_id`. The name agents use. |
+| `title` | `VARCHAR(512)` | Human title. |
+| `page_kind` | `VARCHAR(32)` | `entity` / `concept` / `event` / `procedure` / `other` |
+| `status` | `VARCHAR(32)` | `draft` / `published` / `archived` / `redirected` |
+| `content_route` | `VARCHAR(1024)` UNIQUE | Where the markdown body is. |
 | `content_hash` / `content_chars` | | |
 | `summary` | `TEXT` | One-liner, mirrored into `wiki_index.description`. |
-| `parent_page_id` | `UUID` FK self | **Unused in phase 1** — the sub-page hook. |
+| `parent_page_id` | `VARCHAR(50)` FK self | **Unused in phase 1** — the sub-page hook. |
 | `path` / `depth` | | `path == page_route`, `depth == 0` while flat. |
-| `redirect_page_id` | `UUID` FK self | Target when two pages are merged. |
+| `redirect_page_id` | `VARCHAR(50)` FK self | Target when two pages are merged. |
 | `current_revision_no` | `INTEGER` | |
 | `source_count` | `INTEGER` | Denormalised count of references. |
 | `meta` | `JSONB` | |
@@ -120,13 +141,13 @@ it deny-by-default.
 
 | Column | Type | Notes |
 |---|---|---|
-| `page_id` | `UUID` FK | UNIQUE with `revision_no`. |
+| `page_id` | `VARCHAR(50)` FK | UNIQUE with `revision_no`. |
 | `revision_no` | `INTEGER` | |
-| `content_route` | `TEXT` | `namespaces/<NS>/archive/<route>__0003.md` |
-| `content_hash` | `TEXT` | |
+| `content_route` | `VARCHAR(1024)` | `namespaces/<NS>/archive/<route>__0003.md` |
+| `content_hash` | `VARCHAR(64)` | |
 | `change_summary` | `TEXT` | Usually "superseded by \<file\>". |
-| `ingest_job_id` | `UUID` FK | Which run wrote it. |
-| `produced_by` | `TEXT` | Model id. |
+| `ingest_job_id` | `VARCHAR(50)` FK | Which run wrote it. |
+| `produced_by` | `VARCHAR(256)` | Model id. |
 
 ## wiki_page_reference
 
@@ -134,30 +155,30 @@ The provenance edge. **This is the table the permission model rests on.**
 
 | Column | Type | Notes |
 |---|---|---|
-| `page_id` | `UUID` FK | UNIQUE with `raw_file_id`. |
-| `raw_file_id` | `UUID` FK | |
+| `page_id` | `VARCHAR(50)` FK | UNIQUE with `raw_file_id`. |
+| `raw_file_id` | `VARCHAR(50)` FK | |
 | `citation_no` | `INTEGER` | The `[1]` / `[2]` marker in the markdown. |
 | `excerpt` | `TEXT` | The snippet that justified the claim. |
-| `confidence` | `REAL` | |
+| `confidence` | `FLOAT` | |
 | `first_revision_no` / `last_revision_no` | `INTEGER` | When this source entered/left the page. |
 
 ## wiki_page_link
 
 | Column | Type | Notes |
 |---|---|---|
-| `source_page_id` | `UUID` FK | |
-| `target_page_id` | `UUID` FK | NULL for a dangling link. |
-| `target_route` | `TEXT` | Kept so dangling links stay visible. |
-| `link_kind` | `wiki_link_kind` | `wikilink` / `redirect` / `parent` / `related` |
+| `source_page_id` | `VARCHAR(50)` FK | |
+| `target_page_id` | `VARCHAR(50)` FK | NULL for a dangling link. |
+| `target_route` | `VARCHAR(512)` | Kept so dangling links stay visible. |
+| `link_kind` | `VARCHAR(32)` | `wikilink` / `redirect` / `parent` / `related` |
 
 ## wiki_page_alias
 
 | Column | Type | Notes |
 |---|---|---|
-| `page_id` | `UUID` FK | |
-| `alias` | `TEXT` | `Shin-Etsu` |
-| `alias_norm` | `TEXT` | Lowercased, punctuation stripped. UNIQUE with `page_id`. |
-| `source` | `TEXT` | `llm` / `manual` / `merge` |
+| `page_id` | `VARCHAR(50)` FK | |
+| `alias` | `VARCHAR(512)` | `Shin-Etsu` |
+| `alias_norm` | `VARCHAR(512)` | Lowercased, punctuation stripped. UNIQUE with `page_id`. |
+| `source` | `VARCHAR(32)` | `llm` / `manual` / `merge` |
 
 ## wiki_index
 
@@ -166,43 +187,42 @@ candidate and then fetch it, without a join.
 
 | Column | Type | Notes |
 |---|---|---|
-| `namespace_id` / `page_id` | `UUID` FK | `page_id` UNIQUE. |
-| `namespace_code` | `TEXT` | Denormalised — search filters on it. |
-| `page_route` | `TEXT` | UNIQUE with `namespace_id`. |
-| `title` | `TEXT` | |
+| `namespace_id` / `page_id` | `VARCHAR(50)` FK | `page_id` UNIQUE. |
+| `namespace_code` | `VARCHAR(64)` | Denormalised — search filters on it. |
+| `page_route` | `VARCHAR(512)` | UNIQUE with `namespace_id`. |
+| `title` | `VARCHAR(512)` | |
 | `description` | `TEXT` | The one sentence retrieval ranks on. |
-| `section` | `TEXT` | `Entities` / `Concepts` — mirrors nano_wiki's index.md sections. |
-| `keywords` | `TEXT[]` | Synonyms, abbreviations, Chinese terms. |
-| `aliases` | `TEXT[]` | |
-| `content_route` | `TEXT` | So retrieval never joins to read the file. |
-| `search_text` | `TEXT` | title + description + keywords + aliases. The BM25 field. |
-| `embedding` | `vector(1024)` | NULL until an embedder is wired in. |
-| `embedding_model` | `TEXT` | So you can re-embed selectively. |
+| `section` | `VARCHAR(64)` | `Entities` / `Concepts` — mirrors nano_wiki's index.md sections. |
+| `keywords` | `TEXT` | Comma-delimited. Synonyms, abbreviations, Chinese terms. |
+| `aliases` | `TEXT` | Comma-delimited. |
+| `content_route` | `VARCHAR(1024)` | So retrieval never joins to read the file. |
+| `embedding` | `VECTOR(4096)` | NULL until an embedder is wired in. |
+| `embedding_llm_model` | `VARCHAR(100)` | So you can re-embed selectively. |
 | `source_count` / `backlink_count` / `quality_score` | | Ranking signals. |
-| `page_updated_at` | `TIMESTAMPTZ` | |
+| `page_updated_at` | `TIMESTAMP(0) WITHOUT TIME ZONE` | |
 | `is_stale` | `BOOLEAN` | Description needs regenerating. |
 
 ## wiki_page_chunk
 
 | Column | Type | Notes |
 |---|---|---|
-| `page_id` / `namespace_id` | `UUID` FK | |
+| `page_id` / `namespace_id` | `VARCHAR(50)` FK | |
 | `chunk_no` | `INTEGER` | UNIQUE with `page_id`. |
-| `heading` | `TEXT` | `## Equipment Status` |
+| `heading` | `VARCHAR(512)` | `## Equipment Status` |
 | `content` | `TEXT` | |
 | `char_start` / `char_end` | `INTEGER` | Offsets into the page body. |
-| `embedding` | `vector(1024)` | |
-| `embedding_model` | `TEXT` | |
+| `embedding` | `VECTOR(4096)` | |
+| `embedding_llm_model` | `VARCHAR(100)` | |
 
 ## wiki_ingest_job / wiki_ingest_job_item
 
 | Column | Type | Notes |
 |---|---|---|
-| `namespace_id` | `UUID` FK | |
-| `job_type` | `TEXT` | `ingest` / `reindex` / `resummarize` |
-| `status` | `wiki_job_status` | `pending` / `running` / `succeeded` / `failed` / `cancelled` |
-| `started_at` / `finished_at` | `TIMESTAMPTZ` | |
-| `model` | `TEXT` | |
+| `namespace_id` | `VARCHAR(50)` FK | |
+| `job_type` | `VARCHAR(32)` | `ingest` / `reindex` / `resummarize` |
+| `status` | `VARCHAR(32)` | `pending` / `running` / `succeeded` / `failed` / `cancelled` |
+| `started_at` / `finished_at` | `TIMESTAMP(0)` | |
+| `model` | `VARCHAR(128)` | |
 | `stats` | `JSONB` | Counts, token usage. |
 
 Items add `job_id`, `raw_file_id`, `pages_created`, `pages_updated`,
@@ -214,11 +234,11 @@ Provenance for anything produced *from* the wiki.
 
 | Column | Type | Notes |
 |---|---|---|
-| `name` | `TEXT` | |
-| `artifact_type` | `TEXT` | `report` / `slide` / `answer` / `dataset` / `model_input` |
-| `artifact_route` | `TEXT` | Where the output landed. |
-| `produced_by` | `TEXT` | Model / pipeline / user. |
-| `effective_classification` | `TEXT` | Strongest classification among the sources. |
+| `name` | `VARCHAR(512)` | |
+| `artifact_type` | `VARCHAR(64)` | `report` / `slide` / `answer` / `dataset` / `model_input` |
+| `artifact_route` | `VARCHAR(1024)` | Where the output landed. |
+| `produced_by` | `VARCHAR(256)` | Model / pipeline / user. |
+| `effective_classification` | `VARCHAR(32)` | Strongest classification among the sources. |
 
 Source rows carry `artifact_id`, `namespace_id`, optional `page_id` /
 `raw_file_id`, and `contribution` (`cited` / `context` / `training`).
@@ -239,13 +259,13 @@ Classification = the strongest of theirs (`db/enums.py::strongest_classification
 
 | Column | Type | Notes |
 |---|---|---|
-| `principal_id` | `TEXT` | |
+| `principal_id` | `VARCHAR(256)` | |
 | `query_text` | `TEXT` | |
-| `expanded_terms` | `TEXT[]` | What the expander produced. |
-| `namespaces` | `TEXT[]` | Scope actually searched after ACL filtering. |
-| `hit_page_ids` | `UUID[]` | |
+| `expanded_terms` | `TEXT` | Comma-delimited. What the expander produced. |
+| `namespaces` | `TEXT` | Comma-delimited. Scope actually searched after ACL filtering. |
+| `hit_page_ids` | `TEXT` | Comma-delimited. |
 | `latency_ms` | `INTEGER` | |
-| `backend` | `TEXT` | `local` / `paradedb` |
+| `backend` | `VARCHAR(32)` | `local` / `paradedb` |
 
 Two queries this exists for: pages that never appear in `hit_page_ids` (dead
 weight in the index), and queries with an empty `hit_page_ids` (gaps in the wiki,

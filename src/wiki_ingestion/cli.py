@@ -154,19 +154,31 @@ def grant_cmd(
     console.print(f"[green]granted[/] {permission} on {namespace} to {principal}")
 
 
-@app.command("init-db")
-def init_db_cmd() -> None:
-    """Apply sql/*.sql to the configured ParadeDB instance."""
-    from sqlalchemy import create_engine, text
+@app.command("migrate")
+def migrate_cmd(
+    revision: str = typer.Argument("head", help="Target revision"),
+    sql: bool = typer.Option(False, "--sql", help="Print the SQL instead of running it"),
+) -> None:
+    """Run Alembic migrations against the configured ParadeDB instance.
+
+    Equivalent to `uv run alembic upgrade <revision>`; here so that the whole
+    workflow is reachable from one command.
+    """
+    from alembic import command
+    from alembic.config import Config
 
     settings = get_settings()
-    engine = create_engine(settings.db_url, future=True)
-    sql_dir = Path(__file__).resolve().parents[2] / "sql"
-    with engine.begin() as conn:
-        for script in sorted(sql_dir.glob("*.sql")):
-            console.print(f"[dim]applying[/] {script.name}")
-            conn.execute(text(script.read_text(encoding="utf-8")))
-    console.print("[green]schema applied[/]")
+    cfg = Config(str(_project_root() / "alembic.ini"))
+    cfg.set_main_option("script_location", str(_project_root() / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", settings.db_url)
+    command.upgrade(cfg, revision, sql=sql)
+    if not sql:
+        console.print(f"[green]migrated to[/] {revision}")
+
+
+def _project_root() -> Path:
+    """Repo root, so `wiki migrate` works from any working directory."""
+    return Path(__file__).resolve().parents[2]
 
 
 @app.command("serve")

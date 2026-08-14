@@ -24,7 +24,7 @@ class Settings(BaseSettings):
 
     # -- ParadeDB -----------------------------------------------------------
     db_url: str = "postgresql+psycopg://postgres:postgres@localhost:5432/wiki"
-    embedding_dim: int = 1024
+    embedding_dim: int = 4096
 
     # -- LLM ----------------------------------------------------------------
     llm_provider: LLMProvider = "anthropic"

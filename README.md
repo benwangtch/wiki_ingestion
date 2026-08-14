@@ -20,16 +20,16 @@ Column-by-column schema: **[docs/db_schema.md](docs/db_schema.md)**
 ## Quick start (no database, no API key)
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -e .
+uv sync --all-extras
 cp .env.example .env          # then set WIKI_LLM_PROVIDER=null for an offline run
 
-.venv/bin/wiki init FabOps --name "Fab Operations" --department "Fab Ops"
-.venv/bin/wiki ingest FabOps samples/FabOps
-.venv/bin/wiki ingest YieldEng samples/YieldEng --department "Yield Engineering"
+uv run wiki init FabOps --name "Fab Operations" --department "Fab Ops"
+uv run wiki ingest FabOps samples/FabOps
+uv run wiki ingest YieldEng samples/YieldEng --department "Yield Engineering"
 
-.venv/bin/wiki index                      # what retrieval actually sees
-.venv/bin/wiki search "why did OEE miss target"
-.venv/bin/wiki retrieve "BEOL etch bottleneck" -p 2
+uv run wiki index                      # what retrieval actually sees
+uv run wiki search "why did OEE miss target"
+uv run wiki retrieve "BEOL etch bottleneck" -p 2
 ```
 
 Then look at what it built:
@@ -63,7 +63,7 @@ WIKI_LLM_MODEL=your-local-model
 ## With ParadeDB
 
 ```bash
-docker compose up -d paradedb     # sql/*.sql runs automatically on first boot
+docker compose up -d paradedb
 ```
 
 ```bash
@@ -72,24 +72,40 @@ WIKI_DB_URL=postgresql+psycopg://postgres:postgres@localhost:5432/wiki
 ```
 
 ```bash
-.venv/bin/pip install -e '.[db]'
-.venv/bin/wiki init-db            # only needed if the volume already existed
+uv run alembic upgrade head       # or: uv run wiki migrate
 ```
 
 Nothing else changes — same CLI, same MCP tools.
 
+### Migrations
+
+Alembic owns the schema; the SQLAlchemy models are the source of truth and
+there is no hand-maintained DDL to drift from them.
+
+```bash
+uv run alembic upgrade head                        # apply
+uv run alembic upgrade head --sql                  # review the SQL first
+uv run alembic revision --autogenerate -m "..."    # after changing a model
+uv run alembic downgrade -1                        # roll back one
+```
+
+`alembic/env.py` reads `WIKI_DB_URL`, so the app and the migrations can never
+point at different databases. It also excludes reflected `*_bm25_fulltext`
+indexes from autogenerate — pg_search indexes reflect back in a shape
+SQLAlchemy does not model, and without the exclusion every autogenerate run
+emits a spurious drop for them.
+
 ## Run the MCP server
 
 ```bash
-.venv/bin/pip install -e '.[mcp]'
-.venv/bin/wiki serve                      # stdio
-.venv/bin/wiki serve --transport http     # streamable-http on :8931/mcp
+uv run wiki serve                      # stdio
+uv run wiki serve --transport http     # streamable-http on :8931/mcp
 ```
 
 Register with Claude Code:
 
 ```bash
-claude mcp add wiki -- /path/to/.venv/bin/wiki-mcp
+claude mcp add wiki -- uv --directory /path/to/wiki_ingestion run wiki-mcp
 ```
 
 | Tool | What it does |
@@ -116,16 +132,16 @@ picks, then fetches.
 | `wiki retrieve <query>` | One-shot retrieval, as JSON |
 | `wiki grant <NS> <principal>` | Grant namespace access |
 | `wiki status` | Config + what is in the wiki |
-| `wiki init-db` | Apply `sql/*.sql` to ParadeDB |
+| `wiki migrate` | Run Alembic migrations against ParadeDB |
 | `wiki serve` | Run the MCP server |
 
 ## Layout
 
 ```
-sql/                    schema DDL — the contract, readable without Python
+alembic/                migrations — the schema contract
 src/wiki_ingestion/
   routes.py             route conventions + traversal-safe resolution
-  db/                   SQLAlchemy models mirroring the DDL (WikiBase = audit columns)
+  db/                   SQLAlchemy models (CommonColumnModel = audit columns)
   store/                one interface, two backends (local JSON / ParadeDB)
   llm/                  provider abstraction + prompts
   ingestion/            load → extract → merge → write → index
@@ -137,9 +153,11 @@ tests/                  end-to-end pipeline tests, no model required
 ## Tests
 
 ```bash
-.venv/bin/pip install pytest && .venv/bin/python -m pytest tests -q
+uv run pytest
 ```
 
 They cover the invariants that hold regardless of which model writes the prose:
 routes resolve to real files, re-ingest is idempotent, merges archive the prior
-revision, provenance survives, and ACLs actually hide a namespace.
+revision, provenance survives, and ACLs actually hide a namespace. The schema
+tests compile the models against the PostgreSQL dialect and assert on the DDL,
+so the BM25 storage parameters are checked without needing a database.

@@ -1,55 +1,49 @@
-from __future__ import annotations
+from sqlalchemy import TEXT, Column, ForeignKey, Index, Integer
+from sqlalchemy.dialects.postgresql import JSONB, TIMESTAMP, VARCHAR
 
-import datetime as dt
-import uuid
-
-from sqlalchemy import DateTime, Enum as SAEnum
-from sqlalchemy import ForeignKey, Integer, String, Text
-from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.dialects.postgresql import UUID as PGUUID
-from sqlalchemy.orm import Mapped, mapped_column
-
-from ..base import WikiBase
-from ..enums import JobStatus
+from ..base import ID, CommonColumnModel, new_id
 
 
-class WikiIngestJob(WikiBase):
-    """One ingestion / reindex run. Gives you 'why does this page say that?'."""
+class WikiIngestJob(CommonColumnModel):
+    """One ingestion / reindex run.
+
+    Ingestion is expensive and non-deterministic; without a job record you
+    cannot answer "which run produced this page, and what failed?".
+    """
 
     __tablename__ = "wiki_ingest_job"
 
-    namespace_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_namespace.id", ondelete="CASCADE"),
-        nullable=False,
+    ingest_job_id = Column(ID, primary_key=True, default=new_id)
+    namespace_id = Column(
+        ID, ForeignKey("wiki_namespace.namespace_id", ondelete="CASCADE"), nullable=False
     )
-    job_type: Mapped[str] = mapped_column(
-        String(32), nullable=False, default="ingest", server_default="ingest"
-    )
-    status: Mapped[JobStatus] = mapped_column(
-        SAEnum(JobStatus, name="wiki_job_status"), nullable=False, default=JobStatus.pending
-    )
-    started_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
-    finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
-    model: Mapped[str | None] = mapped_column(String(128))
-    stats: Mapped[dict] = mapped_column(
-        JSONB, nullable=False, default=dict, server_default="{}"
-    )
-    error_message: Mapped[str | None] = mapped_column(Text)
+    job_type = Column(VARCHAR(32), nullable=False, default="ingest")  # ingest|reindex|resummarize
+    # pending | running | succeeded | failed | cancelled
+    status = Column(VARCHAR(32), nullable=False, default="pending")
+    started_at = Column(TIMESTAMP(timezone=False, precision=0), nullable=True)
+    finished_at = Column(TIMESTAMP(timezone=False, precision=0), nullable=True)
+    model = Column(VARCHAR(128), nullable=True)
+    stats = Column(JSONB, nullable=False, default=dict)
+    error_message = Column(TEXT, nullable=True)
+
+    __table_args__ = (Index(f"{__tablename__}_namespace_id", "namespace_id"),)
 
 
-class WikiIngestJobItem(WikiBase):
+class WikiIngestJobItem(CommonColumnModel):
+    """Per-file outcome inside a job."""
+
     __tablename__ = "wiki_ingest_job_item"
 
-    job_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_ingest_job.id", ondelete="CASCADE"),
-        nullable=False,
+    ingest_job_item_id = Column(ID, primary_key=True, default=new_id)
+    ingest_job_id = Column(
+        ID, ForeignKey("wiki_ingest_job.ingest_job_id", ondelete="CASCADE"), nullable=False
     )
-    raw_file_id: Mapped[uuid.UUID | None] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_raw_file.id", ondelete="SET NULL")
+    raw_file_id = Column(
+        ID, ForeignKey("wiki_raw_file.raw_file_id", ondelete="SET NULL"), nullable=True
     )
-    status: Mapped[JobStatus] = mapped_column(
-        SAEnum(JobStatus, name="wiki_job_status"), nullable=False, default=JobStatus.pending
-    )
-    pages_created: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    pages_updated: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    error_message: Mapped[str | None] = mapped_column(Text)
+    status = Column(VARCHAR(32), nullable=False, default="pending")
+    pages_created = Column(Integer, nullable=False, default=0)
+    pages_updated = Column(Integer, nullable=False, default=0)
+    error_message = Column(TEXT, nullable=True)
+
+    __table_args__ = (Index(f"{__tablename__}_ingest_job_id", "ingest_job_id"),)

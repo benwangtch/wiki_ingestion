@@ -1,190 +1,184 @@
-from __future__ import annotations
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import (
+    TEXT,
+    Column,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    UniqueConstraint,
+)
+from sqlalchemy.dialects.postgresql import JSONB, VARCHAR
+from sqlalchemy.orm import relationship
 
-import uuid
-
-from sqlalchemy import BigInteger, Enum as SAEnum
-from sqlalchemy import Float, ForeignKey, Identity, Integer, String, Text, UniqueConstraint
-from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.dialects.postgresql import UUID as PGUUID
-from sqlalchemy.orm import Mapped, mapped_column, relationship
-
-from ..base import WikiBase
-from ..enums import LinkKind, PageKind, PageStatus
+from ..base import ID, CommonColumnModel, new_id
 
 
-class WikiPage(WikiBase):
+class WikiPage(CommonColumnModel):
     """A wiki page. The markdown body lives on disk at ``content_route``."""
 
     __tablename__ = "wiki_page"
-    __table_args__ = (
-        UniqueConstraint("namespace_id", "page_route", name="uq_wiki_page_route"),
-        UniqueConstraint("content_route", name="uq_wiki_page_content"),
+
+    page_id = Column(ID, primary_key=True, default=new_id)
+    namespace_id = Column(
+        ID, ForeignKey("wiki_namespace.namespace_id", ondelete="CASCADE"), nullable=False
     )
 
-    seq_id: Mapped[int] = mapped_column(
-        BigInteger, Identity(always=False), unique=True, nullable=False
-    )
-    namespace_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_namespace.id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    page_route = Column(VARCHAR(512), nullable=False)   # slug: 'Fab_18'
+    title = Column(VARCHAR(512), nullable=False)        # 'Fab 18'
+    page_kind = Column(VARCHAR(32), nullable=False, default="entity")
+    status = Column(VARCHAR(32), nullable=False, default="published")
 
-    page_route: Mapped[str] = mapped_column(String(512), nullable=False)
-    title: Mapped[str] = mapped_column(String(512), nullable=False)
-    page_kind: Mapped[PageKind] = mapped_column(
-        SAEnum(PageKind, name="wiki_page_kind"), nullable=False, default=PageKind.entity
-    )
-    status: Mapped[PageStatus] = mapped_column(
-        SAEnum(PageStatus, name="wiki_page_status"),
-        nullable=False,
-        default=PageStatus.published,
-    )
+    content_route = Column(VARCHAR(1024), nullable=False)
+    content_hash = Column(VARCHAR(64), nullable=True)
+    content_chars = Column(Integer, nullable=True)
+    summary = Column(TEXT, nullable=True)  # one-liner, mirrored into wiki_index
 
-    content_route: Mapped[str] = mapped_column(String(1024), nullable=False)
-    content_hash: Mapped[str | None] = mapped_column(String(64))
-    content_chars: Mapped[int | None] = mapped_column(Integer)
-    summary: Mapped[str | None] = mapped_column(Text)
+    # Phase 1 is flat: parent_page_id is NULL and path == page_route. Setting
+    # these turns the wiki into a tree without a schema change.
+    parent_page_id = Column(ID, ForeignKey("wiki_page.page_id"), nullable=True)
+    path = Column(VARCHAR(1024), nullable=False)
+    depth = Column(Integer, nullable=False, default=0)
 
-    # Hierarchy hooks. Phase 1 leaves parent_page_id NULL and path == page_route.
-    parent_page_id: Mapped[uuid.UUID | None] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_page.id")
-    )
-    path: Mapped[str] = mapped_column(String(1024), nullable=False)
-    depth: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Target when two pages are merged (status = 'redirected').
+    redirect_page_id = Column(ID, ForeignKey("wiki_page.page_id"), nullable=True)
+    current_revision_no = Column(Integer, nullable=False, default=1)
+    source_count = Column(Integer, nullable=False, default=0)
+    meta = Column(JSONB, nullable=False, default=dict)
 
-    redirect_page_id: Mapped[uuid.UUID | None] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_page.id")
-    )
-    current_revision_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    source_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    meta: Mapped[dict] = mapped_column(
-        JSONB, nullable=False, default=dict, server_default="{}"
-    )
-
-    references: Mapped[list["WikiPageReference"]] = relationship(
+    references = relationship(
+        "WikiPageReference",
         back_populates="page",
         cascade="all, delete-orphan",
         foreign_keys="WikiPageReference.page_id",
     )
 
+    __table_args__ = (
+        UniqueConstraint("namespace_id", "page_route", name=f"{__tablename__}_route_unique"),
+        UniqueConstraint("content_route", name=f"{__tablename__}_content_route_unique"),
+        Index(f"{__tablename__}_namespace_id_status", "namespace_id", "status"),
+        Index(f"{__tablename__}_parent_page_id", "parent_page_id"),
+    )
 
-class WikiPageRevision(WikiBase):
+
+class WikiPageRevision(CommonColumnModel):
     """Immutable snapshot of a page body — replaces nano_wiki's archive/ dir."""
 
     __tablename__ = "wiki_page_revision"
+
+    page_revision_id = Column(ID, primary_key=True, default=new_id)
+    page_id = Column(
+        ID, ForeignKey("wiki_page.page_id", ondelete="CASCADE"), nullable=False
+    )
+    revision_no = Column(Integer, nullable=False)
+    content_route = Column(VARCHAR(1024), nullable=False)
+    content_hash = Column(VARCHAR(64), nullable=False)
+    change_summary = Column(TEXT, nullable=True)
+    ingest_job_id = Column(
+        ID, ForeignKey("wiki_ingest_job.ingest_job_id", ondelete="SET NULL"), nullable=True
+    )
+    produced_by = Column(VARCHAR(128), nullable=True)  # model id that wrote it
+
     __table_args__ = (
-        UniqueConstraint("page_id", "revision_no", name="uq_wiki_page_revision"),
+        UniqueConstraint("page_id", "revision_no", name=f"{__tablename__}_revision_unique"),
     )
 
-    page_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_page.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    revision_no: Mapped[int] = mapped_column(Integer, nullable=False)
-    content_route: Mapped[str] = mapped_column(String(1024), nullable=False)
-    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    change_summary: Mapped[str | None] = mapped_column(Text)
-    ingest_job_id: Mapped[uuid.UUID | None] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_ingest_job.id", ondelete="SET NULL")
-    )
-    produced_by: Mapped[str | None] = mapped_column(String(128))
 
-
-class WikiPageReference(WikiBase):
+class WikiPageReference(CommonColumnModel):
     """Provenance edge: this page was produced from this raw file.
 
-    Every fact in a page should be traceable to a row here. It is what lets you
-    answer "if I take this page, which source documents am I effectively
+    It answers "if I expose this page, which source documents am I effectively
     exposing?" — the question the whole permission model rests on.
     """
 
     __tablename__ = "wiki_page_reference"
+
+    page_reference_id = Column(ID, primary_key=True, default=new_id)
+    page_id = Column(
+        ID, ForeignKey("wiki_page.page_id", ondelete="CASCADE"), nullable=False
+    )
+    raw_file_id = Column(
+        ID, ForeignKey("wiki_raw_file.raw_file_id", ondelete="CASCADE"), nullable=False
+    )
+    citation_no = Column(Integer, nullable=True)   # the [1] / [2] marker
+    excerpt = Column(TEXT, nullable=True)          # snippet that justified the claim
+    confidence = Column(Float, nullable=True)
+    first_revision_no = Column(Integer, nullable=True)
+    last_revision_no = Column(Integer, nullable=True)
+
+    page = relationship("WikiPage", back_populates="references", foreign_keys=[page_id])
+
     __table_args__ = (
-        UniqueConstraint("page_id", "raw_file_id", name="uq_wiki_page_reference"),
-    )
-
-    page_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_page.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    raw_file_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_raw_file.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    citation_no: Mapped[int | None] = mapped_column(Integer)
-    excerpt: Mapped[str | None] = mapped_column(Text)
-    confidence: Mapped[float | None] = mapped_column(Float)
-    first_revision_no: Mapped[int | None] = mapped_column(Integer)
-    last_revision_no: Mapped[int | None] = mapped_column(Integer)
-
-    page: Mapped[WikiPage] = relationship(
-        back_populates="references", foreign_keys=[page_id]
+        UniqueConstraint("page_id", "raw_file_id", name=f"{__tablename__}_edge_unique"),
+        Index(f"{__tablename__}_raw_file_id", "raw_file_id"),
     )
 
 
-class WikiPageLink(WikiBase):
+class WikiPageLink(CommonColumnModel):
     """page -> page edge. ``target_page_id`` is NULL for a dangling wikilink."""
 
     __tablename__ = "wiki_page_link"
+
+    page_link_id = Column(ID, primary_key=True, default=new_id)
+    source_page_id = Column(
+        ID, ForeignKey("wiki_page.page_id", ondelete="CASCADE"), nullable=False
+    )
+    target_page_id = Column(
+        ID, ForeignKey("wiki_page.page_id", ondelete="CASCADE"), nullable=True
+    )
+    # Kept as text so dangling links stay visible instead of silently vanishing.
+    target_route = Column(VARCHAR(512), nullable=False)
+    link_kind = Column(VARCHAR(32), nullable=False, default="wikilink")
+
     __table_args__ = (
         UniqueConstraint(
-            "source_page_id", "target_route", "link_kind", name="uq_wiki_page_link"
+            "source_page_id", "target_route", "link_kind", name=f"{__tablename__}_edge_unique"
         ),
-    )
-
-    source_page_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_page.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    target_page_id: Mapped[uuid.UUID | None] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_page.id", ondelete="CASCADE")
-    )
-    target_route: Mapped[str] = mapped_column(String(512), nullable=False)
-    link_kind: Mapped[LinkKind] = mapped_column(
-        SAEnum(LinkKind, name="wiki_link_kind"), nullable=False, default=LinkKind.wikilink
+        Index(f"{__tablename__}_target_page_id", "target_page_id"),
+        Index(f"{__tablename__}_target_route", "target_route"),
     )
 
 
-class WikiPageAlias(WikiBase):
+class WikiPageAlias(CommonColumnModel):
     """Alternate names for a page, so entity resolution is queryable, not lossy."""
 
     __tablename__ = "wiki_page_alias"
+
+    page_alias_id = Column(ID, primary_key=True, default=new_id)
+    page_id = Column(
+        ID, ForeignKey("wiki_page.page_id", ondelete="CASCADE"), nullable=False
+    )
+    alias = Column(VARCHAR(512), nullable=False)
+    alias_norm = Column(VARCHAR(512), nullable=False)  # lowercased, punctuation stripped
+    source = Column(VARCHAR(32), nullable=False, default="llm")  # llm | manual | merge
+
     __table_args__ = (
-        UniqueConstraint("page_id", "alias_norm", name="uq_wiki_page_alias"),
-    )
-
-    page_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_page.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    alias: Mapped[str] = mapped_column(String(512), nullable=False)
-    alias_norm: Mapped[str] = mapped_column(String(512), nullable=False)
-    source: Mapped[str] = mapped_column(
-        String(32), nullable=False, default="llm", server_default="llm"
+        UniqueConstraint("page_id", "alias_norm", name=f"{__tablename__}_alias_unique"),
+        Index(f"{__tablename__}_alias_norm", "alias_norm"),
     )
 
 
-class WikiPageChunk(WikiBase):
+class WikiPageChunk(CommonColumnModel):
     """Chunk-level embeddings — page-level vectors are too coarse for long pages."""
 
     __tablename__ = "wiki_page_chunk"
-    __table_args__ = (
-        UniqueConstraint("page_id", "chunk_no", name="uq_wiki_page_chunk"),
-    )
 
-    page_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_page.id", ondelete="CASCADE"),
-        nullable=False,
+    page_chunk_id = Column(ID, primary_key=True, default=new_id)
+    page_id = Column(
+        ID, ForeignKey("wiki_page.page_id", ondelete="CASCADE"), nullable=False
     )
-    namespace_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_namespace.id", ondelete="CASCADE"),
-        nullable=False,
+    namespace_id = Column(
+        ID, ForeignKey("wiki_namespace.namespace_id", ondelete="CASCADE"), nullable=False
     )
-    chunk_no: Mapped[int] = mapped_column(Integer, nullable=False)
-    heading: Mapped[str | None] = mapped_column(String(512))
-    content: Mapped[str] = mapped_column(Text, nullable=False)
-    char_start: Mapped[int | None] = mapped_column(Integer)
-    char_end: Mapped[int | None] = mapped_column(Integer)
-    embedding_model: Mapped[str | None] = mapped_column(String(128))
-    # `embedding vector(N)` is created by the raw DDL; pgvector's SQLAlchemy type
-    # is attached at runtime in db/session.py when the extra is installed.
+    chunk_no = Column(Integer, nullable=False)
+    heading = Column(VARCHAR(512), nullable=True)  # '## Equipment Status'
+    content = Column(TEXT, nullable=False)
+    char_start = Column(Integer, nullable=True)
+    char_end = Column(Integer, nullable=True)
+    embedding_llm_model = Column(VARCHAR(100), nullable=True)
+    embedding = Column(Vector(4096), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("page_id", "chunk_no", name=f"{__tablename__}_chunk_unique"),
+        Index(f"{__tablename__}_namespace_id", "namespace_id"),
+    )

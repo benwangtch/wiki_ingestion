@@ -1,60 +1,62 @@
-from __future__ import annotations
+from sqlalchemy import TEXT, Column, ForeignKey, Index
+from sqlalchemy.dialects.postgresql import JSONB, VARCHAR
+from sqlalchemy.orm import relationship
 
-import uuid
-
-from sqlalchemy import ForeignKey, String, Text
-from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.dialects.postgresql import UUID as PGUUID
-from sqlalchemy.orm import Mapped, mapped_column, relationship
-
-from ..base import WikiBase
+from ..base import ID, CommonColumnModel, new_id
 
 
-class WikiDerivedArtifact(WikiBase):
+class WikiDerivedArtifact(CommonColumnModel):
     """Something produced *from* wiki content: a report, a deck, a dataset.
 
-    This is the table that answers the question you asked for directly —
-    "which namespaces produced this file, so what should its permissions be?"
-    ``effective_classification`` is the cached answer; the authoritative one is
-    always recomputable from ``sources``.
+    This answers the permission question directly — "which namespaces produced
+    this file, so who may see it?". ``effective_classification`` is the cached
+    answer; the authoritative one is always recomputable from ``sources``.
     """
 
     __tablename__ = "wiki_derived_artifact"
 
-    name: Mapped[str] = mapped_column(String(512), nullable=False)
-    artifact_type: Mapped[str] = mapped_column(String(64), nullable=False)
-    artifact_route: Mapped[str | None] = mapped_column(String(1024))
-    produced_by: Mapped[str | None] = mapped_column(String(256))
-    effective_classification: Mapped[str] = mapped_column(
-        String(32), nullable=False, default="internal", server_default="internal"
-    )
-    meta: Mapped[dict] = mapped_column(
-        JSONB, nullable=False, default=dict, server_default="{}"
+    derived_artifact_id = Column(ID, primary_key=True, default=new_id)
+    name = Column(VARCHAR(512), nullable=False)
+    # report | slide | answer | dataset | model_input
+    artifact_type = Column(VARCHAR(64), nullable=False)
+    artifact_route = Column(VARCHAR(1024), nullable=True)
+    produced_by = Column(VARCHAR(256), nullable=True)  # model / pipeline / user
+    # Strongest classification among the source namespaces; recompute on write.
+    effective_classification = Column(VARCHAR(32), nullable=False, default="internal")
+    meta = Column(JSONB, nullable=False, default=dict)
+
+    sources = relationship(
+        "WikiDerivedArtifactSource",
+        back_populates="artifact",
+        cascade="all, delete-orphan",
     )
 
-    sources: Mapped[list["WikiDerivedArtifactSource"]] = relationship(
-        back_populates="artifact", cascade="all, delete-orphan"
-    )
 
-
-class WikiDerivedArtifactSource(WikiBase):
+class WikiDerivedArtifactSource(CommonColumnModel):
     """One provenance edge from an artifact back to a namespace/page/raw file."""
 
     __tablename__ = "wiki_derived_artifact_source"
 
-    artifact_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_derived_artifact.id", ondelete="CASCADE"),
+    derived_artifact_source_id = Column(ID, primary_key=True, default=new_id)
+    derived_artifact_id = Column(
+        ID,
+        ForeignKey("wiki_derived_artifact.derived_artifact_id", ondelete="CASCADE"),
         nullable=False,
     )
-    namespace_id: Mapped[uuid.UUID] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_namespace.id"), nullable=False
+    namespace_id = Column(
+        ID, ForeignKey("wiki_namespace.namespace_id"), nullable=False
     )
-    page_id: Mapped[uuid.UUID | None] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_page.id", ondelete="SET NULL")
+    page_id = Column(
+        ID, ForeignKey("wiki_page.page_id", ondelete="SET NULL"), nullable=True
     )
-    raw_file_id: Mapped[uuid.UUID | None] = mapped_column(
-        PGUUID(as_uuid=True), ForeignKey("wiki_raw_file.id", ondelete="SET NULL")
+    raw_file_id = Column(
+        ID, ForeignKey("wiki_raw_file.raw_file_id", ondelete="SET NULL"), nullable=True
     )
-    contribution: Mapped[str | None] = mapped_column(Text)
+    contribution = Column(TEXT, nullable=True)  # cited | context | training
 
-    artifact: Mapped[WikiDerivedArtifact] = relationship(back_populates="sources")
+    artifact = relationship("WikiDerivedArtifact", back_populates="sources")
+
+    __table_args__ = (
+        Index(f"{__tablename__}_namespace_id", "namespace_id"),
+        Index(f"{__tablename__}_derived_artifact_id", "derived_artifact_id"),
+    )

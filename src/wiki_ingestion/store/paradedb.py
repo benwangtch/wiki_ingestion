@@ -1,9 +1,14 @@
 """ParadeDB backend — same interface as LocalStore, real tables underneath.
 
-Search goes through pg_search's BM25 index on ``wiki_index``. If pg_search is
-not installed (plain Postgres), the search falls back to ILIKE + the local
-scorer so the tool still works, just less well — that fallback is a
-convenience for dev boxes, not a production path.
+Search goes through the pg_search BM25 index on ``wiki_index``, which is
+declared on the model (``WikiIndex.__table_args__``) and created by Alembic.
+Because the index is built with the ``chinese_lindera`` tokenizer plus
+English-stemmed twin fields, a mixed zh/en query is segmented properly on the
+database side — no client-side CJK handling needed on this path.
+
+If pg_search is not installed (plain Postgres), search falls back to pulling the
+index and scoring it in Python. That is a convenience for dev boxes, not a
+production path.
 """
 
 from __future__ import annotations
@@ -14,6 +19,8 @@ from typing import Any
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
+from .. import routes as R
+from ..db.enums import join_list, split_list
 from ..db.models import (
     WikiIndex,
     WikiNamespace,
@@ -25,7 +32,6 @@ from ..db.models import (
     WikiQueryLog,
     WikiRawFile,
 )
-from .. import routes as R
 from .base import (
     IndexEntry,
     NamespaceRecord,
@@ -34,6 +40,21 @@ from .base import (
     SearchHit,
 )
 from .scoring import rank
+
+# Fields carried by the BM25 index on wiki_index. Both the CJK-tokenized field
+# and its English-stemmed twin are searched, so a mixed query matches either.
+_BM25_FIELDS = (
+    "title",
+    "description",
+    "keywords",
+    "aliases",
+    "page_route",
+    "title_en",
+    "description_en",
+    "keywords_en",
+    "aliases_en",
+    "page_route_en",
+)
 
 
 class ParadeDBStore:
@@ -106,7 +127,7 @@ class ParadeDBStore:
                 raise KeyError(f"unknown namespace {code!r}")
             exists = s.scalar(
                 select(WikiNamespaceAcl).where(
-                    WikiNamespaceAcl.namespace_id == ns.id,
+                    WikiNamespaceAcl.namespace_id == ns.namespace_id,
                     WikiNamespaceAcl.principal_id == principal_id,
                     WikiNamespaceAcl.permission == permission,
                 )
@@ -114,7 +135,7 @@ class ParadeDBStore:
             if exists:
                 return
             acl = WikiNamespaceAcl(
-                namespace_id=ns.id,
+                namespace_id=ns.namespace_id,
                 principal_type=principal_type,
                 principal_id=principal_id,
                 permission=permission,
@@ -131,12 +152,12 @@ class ParadeDBStore:
             ).all():
                 acls = s.scalars(
                     select(WikiNamespaceAcl).where(
-                        WikiNamespaceAcl.namespace_id == ns.id,
+                        WikiNamespaceAcl.namespace_id == ns.namespace_id,
                         WikiNamespaceAcl.is_deleted.is_(False),
                     )
                 ).all()
                 if not acls:
-                    codes.append(ns.code)
+                    codes.append(ns.code)  # unrestricted until someone restricts it
                 elif principal_id and any(
                     a.principal_id in (principal_id, "*") for a in acls
                 ):
@@ -162,6 +183,7 @@ class ParadeDBStore:
                     content_hash=record.content_hash,
                     doc_date=_as_date(record.doc_date),
                     classification=record.classification,
+                    status=record.status,
                     source_uri=record.file_route,
                 )
                 row.stamp_new(self.actor)
@@ -183,11 +205,13 @@ class ParadeDBStore:
                 row.touch(self.actor)
                 s.commit()
 
-    def find_raw_file_by_hash(self, namespace_code: str, content_hash: str) -> RawFileRecord | None:
+    def find_raw_file_by_hash(
+        self, namespace_code: str, content_hash: str
+    ) -> RawFileRecord | None:
         with self.session() as s:
             row = s.scalar(
                 select(WikiRawFile)
-                .join(WikiNamespace, WikiNamespace.id == WikiRawFile.namespace_id)
+                .join(WikiNamespace, WikiNamespace.namespace_id == WikiRawFile.namespace_id)
                 .where(
                     WikiNamespace.code == namespace_code,
                     WikiRawFile.content_hash == content_hash,
@@ -199,7 +223,7 @@ class ParadeDBStore:
         with self.session() as s:
             rows = s.scalars(
                 select(WikiRawFile)
-                .join(WikiNamespace, WikiNamespace.id == WikiRawFile.namespace_id)
+                .join(WikiNamespace, WikiNamespace.namespace_id == WikiRawFile.namespace_id)
                 .where(
                     WikiNamespace.code == namespace_code,
                     WikiRawFile.is_deleted.is_(False),
@@ -221,8 +245,6 @@ class ParadeDBStore:
                     namespace_id=record.namespace_id,
                     page_route=record.page_route,
                     title=record.title,
-                    page_kind=record.page_kind,
-                    status=record.status,
                     content_route=record.content_route,
                     path=record.path or record.page_route,
                 )
@@ -244,8 +266,10 @@ class ParadeDBStore:
         with self.session() as s:
             row = s.scalar(
                 select(WikiPage)
-                .join(WikiNamespace, WikiNamespace.id == WikiPage.namespace_id)
-                .where(WikiNamespace.code == namespace_code, WikiPage.page_route == page_route)
+                .join(WikiNamespace, WikiNamespace.namespace_id == WikiPage.namespace_id)
+                .where(
+                    WikiNamespace.code == namespace_code, WikiPage.page_route == page_route
+                )
             )
             return _page(row, namespace_code) if row else None
 
@@ -261,8 +285,10 @@ class ParadeDBStore:
         with self.session() as s:
             rows = s.scalars(
                 select(WikiPage)
-                .join(WikiNamespace, WikiNamespace.id == WikiPage.namespace_id)
-                .where(WikiNamespace.code == namespace_code, WikiPage.is_deleted.is_(False))
+                .join(WikiNamespace, WikiNamespace.namespace_id == WikiPage.namespace_id)
+                .where(
+                    WikiNamespace.code == namespace_code, WikiPage.is_deleted.is_(False)
+                )
             ).all()
             return [_page(r, namespace_code) for r in rows]
 
@@ -285,7 +311,8 @@ class ParadeDBStore:
                 row.stamp_new(self.actor)
                 s.add(row)
             else:
-                row.citation_no = citation_no if citation_no is not None else row.citation_no
+                if citation_no is not None:
+                    row.citation_no = citation_no
                 row.touch(self.actor)
             s.commit()
 
@@ -293,8 +320,11 @@ class ParadeDBStore:
         with self.session() as s:
             rows = s.execute(
                 select(WikiRawFile, WikiNamespace.code)
-                .join(WikiPageReference, WikiPageReference.raw_file_id == WikiRawFile.id)
-                .join(WikiNamespace, WikiNamespace.id == WikiRawFile.namespace_id)
+                .join(
+                    WikiPageReference,
+                    WikiPageReference.raw_file_id == WikiRawFile.raw_file_id,
+                )
+                .join(WikiNamespace, WikiNamespace.namespace_id == WikiRawFile.namespace_id)
                 .where(WikiPageReference.page_id == page_id)
             ).all()
             return [_raw(r, code) for r, code in rows]
@@ -329,12 +359,14 @@ class ParadeDBStore:
             for target in sorted(set(targets)):
                 target_page = s.scalar(
                     select(WikiPage)
-                    .join(WikiNamespace, WikiNamespace.id == WikiPage.namespace_id)
-                    .where(WikiNamespace.code == namespace_code, WikiPage.page_route == target)
+                    .join(WikiNamespace, WikiNamespace.namespace_id == WikiPage.namespace_id)
+                    .where(
+                        WikiNamespace.code == namespace_code, WikiPage.page_route == target
+                    )
                 )
                 link = WikiPageLink(
                     source_page_id=page_id,
-                    target_page_id=target_page.id if target_page else None,
+                    target_page_id=target_page.page_id if target_page else None,
                     target_route=target,
                 )
                 link.stamp_new(self.actor)
@@ -345,8 +377,8 @@ class ParadeDBStore:
         with self.session() as s:
             src = s.scalars(
                 select(WikiPage.page_route)
-                .join(WikiPageLink, WikiPageLink.source_page_id == WikiPage.id)
-                .join(WikiNamespace, WikiNamespace.id == WikiPage.namespace_id)
+                .join(WikiPageLink, WikiPageLink.source_page_id == WikiPage.page_id)
+                .join(WikiNamespace, WikiNamespace.namespace_id == WikiPage.namespace_id)
                 .where(
                     WikiNamespace.code == namespace_code,
                     WikiPageLink.target_route == page_route,
@@ -367,20 +399,18 @@ class ParadeDBStore:
                     title=entry.title,
                     description=entry.description,
                     content_route=entry.content_route,
-                    search_text=entry.search_text,
                 )
                 row.stamp_new(self.actor)
                 s.add(row)
             row.title = entry.title
             row.description = entry.description
             row.section = entry.section
-            row.keywords = entry.keywords
-            row.aliases = entry.aliases
+            row.keywords = join_list(entry.keywords)
+            row.aliases = join_list(entry.aliases)
             row.content_route = entry.content_route
-            row.search_text = entry.search_text
             row.source_count = entry.source_count
             row.backlink_count = entry.backlink_count
-            row.page_updated_at = dt.datetime.now().astimezone()
+            row.page_updated_at = dt.datetime.now()
             row.is_stale = False
             row.touch(self.actor)
             s.commit()
@@ -413,6 +443,22 @@ class ParadeDBStore:
                 )
         return self._bm25_available
 
+    @staticmethod
+    def build_bm25_query(terms: list[str]) -> str:
+        """Build a pg_search query string.
+
+        Each expanded term is searched across every BM25 field, quoted so that a
+        multi-word term stays a phrase. Terms are OR'd; BM25 handles the weighting.
+        """
+        clauses: list[str] = []
+        for term in terms:
+            cleaned = term.strip().replace('"', " ").replace(":", " ").strip()
+            if not cleaned:
+                continue
+            for field in _BM25_FIELDS:
+                clauses.append(f'{field}:"{cleaned}"')
+        return " OR ".join(clauses)
+
     def search_index(self, terms: list[str], namespace_codes: list[str] | None = None,
                      limit: int = 10) -> list[SearchHit]:
         if not terms:
@@ -421,17 +467,19 @@ class ParadeDBStore:
             # Plain Postgres: pull the (small) index and score in Python.
             return rank(self.list_index(namespace_codes), terms, limit)
 
-        # pg_search query-string syntax: OR the expanded terms together and let
-        # BM25 do the weighting. Quoting keeps multi-word terms as phrases.
-        query = " OR ".join(f'"{t}"' for t in terms if t.strip())
+        query = self.build_bm25_query(terms)
+        if not query:
+            return []
+
         sql = text(
             """
-            SELECT i.id, i.namespace_id, i.namespace_code, i.page_id, i.page_route,
-                   i.title, i.description, i.content_route, i.section,
-                   i.keywords, i.aliases, i.source_count, i.backlink_count,
-                   i.page_updated_at, paradedb.score(i.seq_id) AS score
+            SELECT i.index_id, i.namespace_id, i.namespace_code, i.page_id,
+                   i.page_route, i.title, i.description, i.content_route,
+                   i.section, i.keywords, i.aliases, i.source_count,
+                   i.backlink_count, i.page_updated_at,
+                   paradedb.score(i.index_id) AS score
             FROM   wiki_index i
-            WHERE  i.search_text @@@ :query
+            WHERE  i.index_id @@@ :query
               AND  i.is_deleted = false
               AND  (:ns_filter = false OR i.namespace_code = ANY(:codes))
             ORDER  BY score DESC
@@ -452,28 +500,72 @@ class ParadeDBStore:
         return [
             SearchHit(
                 entry=IndexEntry(
-                    id=str(r["id"]),
-                    namespace_id=str(r["namespace_id"]),
+                    id=r["index_id"],
+                    namespace_id=r["namespace_id"],
                     namespace_code=r["namespace_code"],
-                    page_id=str(r["page_id"]),
+                    page_id=r["page_id"],
                     page_route=r["page_route"],
                     title=r["title"],
                     description=r["description"],
                     content_route=r["content_route"],
                     section=r["section"],
-                    keywords=list(r["keywords"] or []),
-                    aliases=list(r["aliases"] or []),
+                    keywords=split_list(r["keywords"]),
+                    aliases=split_list(r["aliases"]),
                     source_count=r["source_count"],
                     backlink_count=r["backlink_count"],
-                    page_updated_at=r["page_updated_at"].isoformat()
-                    if r["page_updated_at"]
-                    else None,
+                    page_updated_at=(
+                        r["page_updated_at"].isoformat() if r["page_updated_at"] else None
+                    ),
                 ),
                 score=float(r["score"]),
                 matched_terms=terms,
             )
             for r in rows
         ]
+
+    def search_raw_files(self, terms: list[str], namespace_codes: list[str] | None = None,
+                         limit: int = 10) -> list[dict[str, Any]]:
+        """BM25 over the source documents themselves.
+
+        This is the ParadeDB replacement for the local backend's body scan:
+        "which meeting minutes mention the RF matching network?".
+        """
+        if not terms or not self._has_bm25():
+            return []
+        clauses = []
+        for term in terms:
+            cleaned = term.strip().replace('"', " ").replace(":", " ").strip()
+            if cleaned:
+                for field in ("file_name", "extracted_text", "file_name_en", "extracted_text_en"):
+                    clauses.append(f'{field}:"{cleaned}"')
+        if not clauses:
+            return []
+
+        sql = text(
+            """
+            SELECT f.raw_file_id, f.file_route, f.file_name, f.doc_date,
+                   n.code AS namespace_code,
+                   paradedb.score(f.raw_file_id) AS score
+            FROM   wiki_raw_file f
+            JOIN   wiki_namespace n ON n.namespace_id = f.namespace_id
+            WHERE  f.raw_file_id @@@ :query
+              AND  f.is_deleted = false
+              AND  (:ns_filter = false OR n.code = ANY(:codes))
+            ORDER  BY score DESC
+            LIMIT  :limit
+            """
+        )
+        with self.session() as s:
+            rows = s.execute(
+                sql,
+                {
+                    "query": " OR ".join(clauses),
+                    "ns_filter": namespace_codes is not None,
+                    "codes": namespace_codes or [],
+                    "limit": limit,
+                },
+            ).mappings().all()
+        return [dict(r) for r in rows]
 
     # -- telemetry ----------------------------------------------------------
     def log_query(self, principal_id: str | None, query_text: str, expanded: list[str],
@@ -482,9 +574,9 @@ class ParadeDBStore:
             row = WikiQueryLog(
                 principal_id=principal_id,
                 query_text=query_text,
-                expanded_terms=expanded,
-                namespaces=namespaces,
-                hit_page_ids=hit_page_ids,
+                expanded_terms=join_list(expanded),
+                namespaces=join_list(namespaces),
+                hit_page_ids=join_list(hit_page_ids),
                 latency_ms=latency_ms,
                 backend=self.backend,
             )
@@ -507,14 +599,14 @@ def _as_date(value: Any) -> dt.date | None:
 
 def _ns(row: WikiNamespace) -> NamespaceRecord:
     return NamespaceRecord(
-        id=str(row.id),
+        id=row.namespace_id,
         code=row.code,
         display_name=row.display_name,
         department=row.department,
         description=row.description,
         storage_route=row.storage_route,
         classification=row.classification,
-        parent_namespace_id=str(row.parent_namespace_id) if row.parent_namespace_id else None,
+        parent_namespace_id=row.parent_namespace_id,
         path=row.path,
         depth=row.depth,
     )
@@ -522,8 +614,8 @@ def _ns(row: WikiNamespace) -> NamespaceRecord:
 
 def _raw(row: WikiRawFile, namespace_code: str) -> RawFileRecord:
     return RawFileRecord(
-        id=str(row.id),
-        namespace_id=str(row.namespace_id),
+        id=row.raw_file_id,
+        namespace_id=row.namespace_id,
         namespace_code=namespace_code,
         file_route=row.file_route,
         file_name=row.file_name,
@@ -531,26 +623,26 @@ def _raw(row: WikiRawFile, namespace_code: str) -> RawFileRecord:
         size_bytes=row.size_bytes or 0,
         media_type=row.media_type,
         doc_date=row.doc_date.isoformat() if row.doc_date else None,
-        status=str(getattr(row.status, "value", row.status)),
+        status=row.status,
         classification=row.classification,
     )
 
 
 def _page(row: WikiPage, namespace_code: str) -> PageRecord:
     return PageRecord(
-        id=str(row.id),
-        namespace_id=str(row.namespace_id),
+        id=row.page_id,
+        namespace_id=row.namespace_id,
         namespace_code=namespace_code,
         page_route=row.page_route,
         title=row.title,
         content_route=row.content_route,
-        page_kind=str(getattr(row.page_kind, "value", row.page_kind)),
-        status=str(getattr(row.status, "value", row.status)),
+        page_kind=row.page_kind,
+        status=row.status,
         summary=row.summary,
         content_hash=row.content_hash,
         content_chars=row.content_chars or 0,
         current_revision_no=row.current_revision_no,
-        parent_page_id=str(row.parent_page_id) if row.parent_page_id else None,
+        parent_page_id=row.parent_page_id,
         path=row.path,
         depth=row.depth,
         source_count=row.source_count,
@@ -559,17 +651,17 @@ def _page(row: WikiPage, namespace_code: str) -> PageRecord:
 
 def _index(row: WikiIndex) -> IndexEntry:
     return IndexEntry(
-        id=str(row.id),
-        namespace_id=str(row.namespace_id),
+        id=row.index_id,
+        namespace_id=row.namespace_id,
         namespace_code=row.namespace_code,
-        page_id=str(row.page_id),
+        page_id=row.page_id,
         page_route=row.page_route,
         title=row.title,
         description=row.description,
         content_route=row.content_route,
         section=row.section,
-        keywords=list(row.keywords or []),
-        aliases=list(row.aliases or []),
+        keywords=split_list(row.keywords),
+        aliases=split_list(row.aliases),
         source_count=row.source_count,
         backlink_count=row.backlink_count,
         page_updated_at=row.page_updated_at.isoformat() if row.page_updated_at else None,

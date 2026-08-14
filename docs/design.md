@@ -9,13 +9,16 @@
 - **檔案放本地，DB 只存 route。** page / raw file 的內容都在
   `data/namespaces/<NS>/{raw,pages,archive}/` 底下，DB 存的是相對路徑（route）加上
   metadata。這樣 POC 不需要資料庫也能跑，之後接 ParadeDB 不用改介面。
-- **15 張表**，每張都繼承同一組 base 欄位（`remark` / `create_datetime` /
-  `update_datetime` / `create_user` / `update_user` + `is_deleted` / `row_version`）。
-  你列的四張（index、page、raw file、page reference）是核心，我另外補了 11 張，
+- **15 張表**，每張都繼承 `CommonColumnModel`（`remark` / `create_datetime` /
+  `update_datetime` / `create_user` / `update_user` + `is_deleted` / `row_version`），
+  照你們 team 的 model 寫法（`Column(...)`、`VARCHAR(50)` PK、`__table_args__` 裡
+  宣告 Index/UniqueConstraint）。你列的四張是核心，我另外補了 11 張，
   理由見 [缺什麼](#what-was-missing)。
-- **id 一律用 UUID**，namespace / raw file / page 都有自己的穩定 id，
-  `wiki_derived_artifact_source` 就能記錄「這份產出用了哪些 namespace 的哪些檔案」，
-  權限 = 各來源 namespace classification 的聯集。
+- **PK 是 `VARCHAR(50)` 存 UUID 字串**，跟你們 `news_id` 的作法一致。附帶好處是
+  pg_search 的 `key_field` 可以直接指向 PK，不需要額外的 surrogate integer。
+- **BM25 index 用 `chinese_lindera` tokenizer**，並且每個欄位再開一組 `*_en`
+  用 default tokenizer + English stemmer，中英混雜的 query 兩邊都能命中。
+- **schema 由 Alembic 管**，model 是 single source of truth，沒有手寫 DDL 會漂移。
 - **MCP tool 四個**：`list_wiki_namespaces` / `search_wiki` / `get_wiki_page` /
   `retrieve_wiki_context`。搜尋只回 index 一行描述，agent 自己挑，再去讀 page ——
   這是 token 成本差一個數量級的關鍵。
@@ -151,14 +154,15 @@ without invalidating anything an agent has cached.
 
 ## 4. The tables
 
-Full DDL: [`sql/001_schema.sql`](../sql/001_schema.sql). Column-by-column
+Models: [`src/wiki_ingestion/db/models/`](../src/wiki_ingestion/db/models/).
+Migrations: [`alembic/versions/`](../alembic/versions/). Column-by-column
 reference: [`db_schema.md`](db_schema.md).
 
-Every table carries the same base columns:
+Every table inherits `CommonColumnModel`:
 
 ```
-id UUID PK · remark · create_datetime · update_datetime · create_user · update_user
-           · is_deleted · row_version
+<table>_id VARCHAR(50) PK · remark · create_datetime · update_datetime
+                          · create_user · update_user · is_deleted · row_version
 ```
 
 `is_deleted` and `row_version` are additions to what you specified. Soft delete
@@ -203,13 +207,56 @@ Today `path == page_route` and `depth == 0`. When you want sub-pages, set the
 parent and the materialised path; retrieval keeps working because it addresses
 pages by `(namespace, page_route)`, which does not change.
 
-### Two columns worth explaining
+### Conventions worth explaining
 
+- **Primary keys are `VARCHAR(50)` holding a UUID string**, following the team
+  convention. Beyond consistency it has a concrete payoff here: pg_search's
+  `key_field` points straight at the primary key, so the BM25 indexes need no
+  surrogate integer column.
+- **Status/kind columns are `VARCHAR`, not PostgreSQL `ENUM`.** Adding a value to
+  an ENUM needs a migration, and these sets grow (a new page kind, a new artifact
+  type). The allowed values live in `db/enums.py`.
+- **List-valued columns are delimited `TEXT`, not `TEXT[]`** — `keywords`,
+  `aliases`, and the query-log columns. That is what lets them sit inside the
+  BM25 index alongside the free-text columns, the same way `company_tags` and
+  `keyword_tags` do in the team's `news` table.
 - `wiki_raw_file.extracted_text` duplicates what is on disk. It is there so
   ParadeDB can BM25 the raw material — "which meeting mentioned the RF matching
   network?" — without opening every file. The file stays the source of truth.
-- `seq_id BIGINT` on the three searchable tables exists only because pg_search's
-  `key_field` wants a monotonic integer key. The UUID `id` remains the identity.
+
+### BM25 indexing and CJK
+
+The BM25 indexes are declared on the models (`__table_args__`) and created by
+Alembic, so they are versioned with everything else:
+
+```python
+Index(
+    f"{__tablename__}_bm25_fulltext",
+    "index_id", "title", "description", "keywords", "aliases",
+    "page_route", "namespace_code",
+    postgresql_using="bm25",
+    postgresql_with=bm25_with(
+        "index_id", "title", "description", "keywords", "aliases", "page_route"
+    ),
+)
+```
+
+`bm25_with()` generates two fields per column: the column's own name tokenized
+with **`chinese_lindera`** (proper CJK segmentation), and a `<column>_en` twin
+over the same column using the default tokenizer with an English stemmer. Search
+queries both sets, so a mixed zh/en question matches whichever fits — this is
+what makes "冰水機 chiller 更換" work against an English index, on the database
+side rather than in application code.
+
+> **One deviation from the sample this was modelled on.** SQLAlchemy renders
+> `postgresql_with` values **verbatim** into the `WITH (...)` clause, and
+> PostgreSQL's storage-parameter grammar only accepts an identifier, a number,
+> or a quoted string — so an unquoted `text_fields = {"title": ...}` is a syntax
+> error at the `{`. `bm25_with()` therefore emits the JSON already wrapped in
+> single quotes, producing ParadeDB's documented form
+> `text_fields='{...}'`. Worth checking whether the original model ever actually
+> created its index through SQLAlchemy, or whether that index was applied by
+> hand. `tests/test_db_schema.py` pins the quoting so it cannot regress.
 
 ---
 
@@ -331,7 +378,11 @@ Honest list of what this POC does not do yet.
   once merge quality is trusted.
 - **The principal is a tool argument**, not an authenticated identity. Fine for a
   POC, not for real ACLs.
-- **`init-db` executes the SQL files directly.** Real deployments want Alembic,
-  or at least a migrations table.
 - **Concurrency.** `row_version` is on every row but nothing checks it yet;
   parallel ingestion of two documents touching the same page can interleave.
+- **The migration has not been run against a live ParadeDB.** It renders to valid
+  PostgreSQL (`alembic upgrade head --sql`) and the BM25 clause matches
+  ParadeDB's documented syntax, but this environment has no Docker daemon, so
+  `chinese_lindera` acceptance is unverified. Run
+  `docker compose up -d paradedb && uv run alembic upgrade head` once before
+  trusting it.
